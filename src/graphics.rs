@@ -54,6 +54,9 @@ pub type Display213BlackWhite = Display<128, 250, { buffer_len::<Color>(128, 250
 /// The screen uses a 128 pixel wide buffer but only 122 pixels are visible.
 pub type Display213TriColor = Display<128, 250, { buffer_len::<TriColor>(128, 250) }, TriColor>;
 
+/// Graphics display for the WeAct Studio 3.7 inch B/W display.
+pub type Display370BlackWhite = Display<240, 416, { buffer_len::<Color>(240, 416) }, Color>;
+
 /// Generically-sized B/W display buffer.
 ///
 /// `WIDTH` must be a multiple of 8. `BUFFER_SIZE` can be calculated using [`buffer_len`].

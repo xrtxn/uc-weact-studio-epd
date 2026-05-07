@@ -5,7 +5,10 @@
 
 /// Color definitions
 mod color;
+#[cfg(not(feature = "uc8253"))]
 mod command;
+#[cfg(feature = "uc8253")]
+mod command_uc8253;
 mod driver;
 mod flag;
 #[cfg_attr(docsrs, doc(cfg(feature = "graphics")))]

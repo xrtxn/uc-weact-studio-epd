@@ -21,6 +21,8 @@ default = ["graphics"]
 graphics = ["dep:embedded-graphics"]
 # Switch to a blocking API. Replaces the async API.
 blocking = []
+# Use the UC8253 controller (instead of SSD1680)
+uc8253 = []
 
 [package.metadata.docs.rs]
 all-features = true

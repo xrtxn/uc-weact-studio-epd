@@ -17,8 +17,13 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use crate::graphics::Display;
 use crate::{
     color::{self, ColorType},
-    command, flag, lut, Color, Result, TriColor,
+    flag, lut, Color, Result, TriColor,
 };
+
+#[cfg(not(feature = "uc8253"))]
+use crate::command;
+#[cfg(feature = "uc8253")]
+use crate::command_uc8253 as command;
 
 /// Display driver for the WeAct Studio 2.9 inch B/W display.
 pub type WeActStudio290BlackWhiteDriver<DI, BSY, RST, DELAY> =
@@ -32,6 +37,9 @@ pub type WeActStudio213BlackWhiteDriver<DI, BSY, RST, DELAY> =
 /// Display driver for the WeAct Studio 2.13 inch Tri-Color display.
 pub type WeActStudio213TriColorDriver<DI, BSY, RST, DELAY> =
     DisplayDriver<DI, BSY, RST, DELAY, 128, 122, 250, TriColor>;
+/// Display driver for the WeAct Studio 3.7 inch B/W display.
+pub type WeActStudio370BlackWhiteDriver<DI, BSY, RST, DELAY> =
+    DisplayDriver<DI, BSY, RST, DELAY, 240, 240, 416, Color>;
 
 /// The main driver struct that manages the communication with the display.
 ///
@@ -94,6 +102,23 @@ where
     }
 
     /// Initialize the display
+    #[cfg(feature = "uc8253")]
+    pub async fn init(&mut self) -> Result<()> {
+        self.hw_reset().await;
+        self.wait_until_idle().await;
+
+        // Panel setting: 0x1F, 0x0D sets correct mapping for Black=0x00 / White=0xFF and fixes flipping
+        self.command_with_data(command::PANEL_SETTING, &[0x1F, 0x0D])
+            .await?;
+        self.command_with_data(command::VCOM_AND_DATA_INTERVAL, &[0x97])
+            .await?;
+
+        self.using_partial_mode = false;
+        Ok(())
+    }
+
+    /// Initialize the display
+    #[cfg(not(feature = "uc8253"))]
     pub async fn init(&mut self) -> Result<()> {
         self.hw_reset().await;
         self.command(command::SW_RESET).await?;
@@ -209,6 +234,25 @@ where
     }
 
     /// Start a full refresh of the display.
+    #[cfg(feature = "uc8253")]
+    pub async fn full_refresh(&mut self) -> Result<()> {
+        self.initial_full_refresh_done = true;
+        self.using_partial_mode = false;
+
+        self.command(command::POWER_ON).await?;
+        self.wait_until_idle().await;
+
+        self.command(command::DISPLAY_REFRESH).await?;
+        self.delay.delay_ms(100).await;
+        self.wait_until_idle().await;
+
+        self.command(command::POWER_OFF).await?;
+        self.wait_until_idle().await;
+        Ok(())
+    }
+
+    /// Trigger a full refresh of the display.
+    #[cfg(not(feature = "uc8253"))]
     pub async fn full_refresh(&mut self) -> Result<()> {
         self.initial_full_refresh_done = true;
         self.using_partial_mode = false;
@@ -247,6 +291,15 @@ where
         Ok(())
     }
 
+    #[cfg(feature = "uc8253")]
+    async fn use_partial_frame(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
+        self.set_ram_area(x, y, x + width - 1, y + height - 1)
+            .await?;
+        self.set_ram_counter(x, y).await?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "uc8253"))]
     async fn use_partial_frame(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
         // TODO: make sure positions are byte-aligned
         self.set_ram_area(x, y, x + width - 1, y + height - 1)
@@ -255,6 +308,7 @@ where
         Ok(())
     }
 
+    #[cfg(not(feature = "uc8253"))]
     async fn set_ram_area(
         &mut self,
         start_x: u32,
@@ -284,6 +338,34 @@ where
         Ok(())
     }
 
+    #[cfg(feature = "uc8253")]
+    async fn set_ram_area(
+        &mut self,
+        start_x: u32,
+        start_y: u32,
+        end_x: u32,
+        end_y: u32,
+    ) -> Result<()> {
+        assert!(start_x < end_x);
+        assert!(start_y < end_y);
+
+        self.command_with_data(
+            0x90, // SET_RAM_ADDRESS for UC8253
+            &[
+                (start_x >> 3) as u8,
+                (end_x >> 3) as u8,
+                start_y as u8,
+                (start_y >> 8) as u8,
+                end_y as u8,
+                (end_y >> 8) as u8,
+                0x01, // According to WeAct code
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "uc8253"))]
     async fn set_ram_counter(&mut self, x: u32, y: u32) -> Result<()> {
         // x is positioned in bytes, so the last 3 bits which show the position inside a byte in the ram
         // aren't relevant
@@ -293,6 +375,16 @@ where
         // 2 Databytes: A[7:0] & 0..A[8]
         self.command_with_data(command::SET_RAMY_COUNTER, &[y as u8, (y >> 8) as u8])
             .await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "uc8253")]
+    async fn set_ram_counter(&mut self, x: u32, y: u32) -> Result<()> {
+        self.command_with_data(
+            0x65, // setpos for UC8253
+            &[(x >> 3) as u8, (y >> 8) as u8, y as u8],
+        )
+        .await?;
         Ok(())
     }
 
@@ -311,15 +403,29 @@ where
         Ok(())
     }
 
-    /// Waits until device isn't busy anymore (busy == HIGH).
+    /// Waits until device isn't busy anymore.
     async fn wait_until_idle(&mut self) {
-        #[cfg(feature = "blocking")]
-        while self.busy.is_high().unwrap_or(true) {
-            self.delay.delay_ms(1)
+        #[cfg(not(feature = "uc8253"))]
+        {
+            #[cfg(feature = "blocking")]
+            while self.busy.is_high().unwrap_or(true) {
+                self.delay.delay_ms(1)
+            }
+
+            #[cfg(not(feature = "blocking"))]
+            let _ = self.busy.wait_for_low().await;
         }
 
-        #[cfg(not(feature = "blocking"))]
-        let _ = self.busy.wait_for_low().await;
+        #[cfg(feature = "uc8253")]
+        {
+            #[cfg(feature = "blocking")]
+            while self.busy.is_low().unwrap_or(true) {
+                self.delay.delay_ms(1)
+            }
+
+            #[cfg(not(feature = "blocking"))]
+            let _ = self.busy.wait_for_high().await;
+        }
     }
 
     /// Sending a command and the data belonging to it.
@@ -362,6 +468,39 @@ where
     /// Start a fast refresh of the display using the current in-screen buffers.
     ///
     /// If the display hasn't done a [`Self::full_refresh`] yet, it will do that first.
+    #[cfg(feature = "uc8253")]
+    pub async fn fast_refresh(&mut self) -> Result<()> {
+        if !self.initial_full_refresh_done {
+            self.full_refresh().await?;
+        }
+
+        self.command_with_data(0xE0, &[0x02]).await?;
+        // 0x6E or 0x5F is used to force a specific temperature profile for fast update
+        self.command_with_data(0xE5, &[0x5F]).await?;
+        self.command_with_data(command::VCOM_AND_DATA_INTERVAL, &[0xD7])
+            .await?;
+
+        self.command(command::POWER_ON).await?;
+        self.wait_until_idle().await;
+
+        self.command(command::DISPLAY_REFRESH).await?;
+        self.delay.delay_ms(10).await;
+        self.wait_until_idle().await;
+
+        self.command(command::POWER_OFF).await?;
+        self.wait_until_idle().await;
+
+        // Reset to normal VCOM setting for future full refreshes
+        self.command_with_data(command::VCOM_AND_DATA_INTERVAL, &[0x97])
+            .await?;
+
+        Ok(())
+    }
+
+    /// Start a fast refresh of the display using the current in-screen buffers.
+    ///
+    /// If the display hasn't done a [`Self::full_refresh`] yet, it will do that first.
+    #[cfg(not(feature = "uc8253"))]
     pub async fn fast_refresh(&mut self) -> Result<()> {
         if !self.initial_full_refresh_done {
             // There a bug here which causes the new image to overwrite the existing image which then
